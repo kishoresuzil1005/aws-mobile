@@ -28,6 +28,7 @@ services:
       - AWS_REGION=us-east-1
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - SECRET_KEY=${SECRET_KEY}
     depends_on:
       - db
     # Command for development, enabling hot-reload
@@ -48,7 +49,7 @@ services:
       - POSTGRES_SERVER=db
       - POSTGRES_PORT=5432
       - REDIS_URL=redis://redis:6379/0
-      - SECRET_KEY=supersecretkeythatyoushouldchange
+      - SECRET_KEY=${SECRET_KEY}
       - POSTGRES_USER=postgres
       - POSTGRES_PASSWORD=postgres
       - POSTGRES_DB=cloudops
@@ -69,12 +70,43 @@ services:
       - POSTGRES_SERVER=db
       - POSTGRES_PORT=5432
       - REDIS_URL=redis://redis:6379/0
-      - SECRET_KEY=supersecretkeythatyoushouldchange
+      - SECRET_KEY=${SECRET_KEY}
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
       - AWS_DEFAULT_REGION=us-east-1
     depends_on:
       - redis
 
+  opensearch:
+    image: opensearchproject/opensearch:2.11.0
+    container_name: opensearch-node
+    environment:
+      - discovery.type=single-node
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=Admin12345678!
+    ports:
+      - "9200:9200"
+      - "9600:9600"
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+
+  loki:
+    image: grafana/loki:2.9.2
+    ports:
+      - "3100:3100"
+    command: -config.file=/etc/loki/local-config.yaml
+
+  fluent-bit:
+    image: fluent/fluent-bit:2.1
+    volumes:
+      - ./logging/fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf
+    ports:
+      - "24224:24224"
+      - "24224:24224/udp"
+      - "5170:5170"
+    depends_on:
+      - opensearch
+      - loki
+
 volumes:
   postgres_data:
+  opensearch_data:

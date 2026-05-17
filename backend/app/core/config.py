@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     POSTGRES_PORT: str = "5432"
     
     # Auth Settings
-    SECRET_KEY: str = "REPLACE_WITH_A_SUPER_SECRET_KEY_IN_PRODUCTION"
+    SECRET_KEY: str = "supersecretkeythatyoushouldchange"
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7

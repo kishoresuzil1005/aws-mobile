@@ -11,7 +11,10 @@ from app.services.aws.ec2 import discover_ec2_instances
 from app.services.aws.rds import discover_rds_instances
 from app.services.aws.s3 import discover_s3_buckets
 from app.services.aws.eks import discover_eks_clusters
-from app.services.aws.cloudwatch import get_cpu_metrics, get_network_in_metrics, get_network_out_metrics, get_metric_data
+from app.services.aws.cloudwatch import (
+    get_cpu_metrics, get_network_in_metrics, get_network_out_metrics, get_metric_data,
+    get_memory_metrics, get_restart_metrics, get_failed_deployment_metrics
+)
 from app.services.aws.cost_explorer import get_daily_costs
 
 def get_or_create_default_aws_account(db):
@@ -96,6 +99,9 @@ def collect_metrics_task():
                 ("CPUUtilization", get_cpu_metrics),
                 ("NetworkIn", get_network_in_metrics),
                 ("NetworkOut", get_network_out_metrics),
+                ("MemoryUtilization", get_memory_metrics),
+                ("RestartCount", get_restart_metrics),
+                ("FailedDeployments", get_failed_deployment_metrics),
             ]
             
             for metric_name, fetch_func in metrics_to_fetch:
@@ -157,50 +163,42 @@ def scan_incidents_task():
         compute_resources = db.query(Resource).filter(Resource.resource_type == "ec2").all()
         
         for res in compute_resources:
-            # Rule 1: High CPU Detection (> 90%)
-            latest_cpu = db.query(Metric).filter(
-                Metric.resource_id == res.id,
-                Metric.metric_name == "CPUUtilization"
-            ).order_by(Metric.timestamp.desc()).first()
-            
-            if latest_cpu and latest_cpu.value > 90:
-                # Check for existing open incident for CPU on this resource
-                existing = db.query(Incident).filter(
-                    Incident.resource_id == res.id,
-                    Incident.status == IncidentStatus.OPEN,
-                    Incident.title.like("%High CPU%")
-                ).first()
-                
-                if not existing:
-                    db.add(Incident(
-                        title=f"High CPU Utilization: {res.name or res.provider_resource_id}",
-                        description=f"CPU utilization is at {latest_cpu.value:.2f}%, exceeding the 90% threshold.",
-                        status=IncidentStatus.OPEN,
-                        severity=IncidentSeverity.HIGH,
-                        resource_id=res.id
-                    ))
-            
-            # Rule 2: Service Unavailable (StatusCheckFailed > 0)
-            latest_health = db.query(Metric).filter(
-                Metric.resource_id == res.id,
-                Metric.metric_name == "StatusCheckFailed"
-            ).order_by(Metric.timestamp.desc()).first()
-            
-            if latest_health and latest_health.value > 0:
-                existing = db.query(Incident).filter(
-                    Incident.resource_id == res.id,
-                    Incident.status == IncidentStatus.OPEN,
-                    Incident.title.like("%Unavailable%")
-                ).first()
-                
-                if not existing:
-                    db.add(Incident(
-                        title=f"Service Unavailable: {res.name or res.provider_resource_id}",
-                        description="AWS Status Check reported a failure (StatusCheckFailed > 0).",
-                        status=IncidentStatus.OPEN,
-                        severity=IncidentSeverity.CRITICAL,
-                        resource_id=res.id
-                    ))
+            # Define rules: (MetricName, Threshold, Condition, IncidentTitle, Severity, DescriptionTemplate)
+            rules = [
+                ("CPUUtilization", 90, "gt", "High CPU Utilization", IncidentSeverity.HIGH, "CPU utilization is at {value:.2f}%, exceeding the 90% threshold."),
+                ("MemoryUtilization", 90, "gt", "High Memory Utilization", IncidentSeverity.HIGH, "Memory utilization is at {value:.2f}%, exceeding the 90% threshold."),
+                ("StatusCheckFailed", 0, "gt", "Service Unavailable", IncidentSeverity.CRITICAL, "AWS Status Check reported a failure (StatusCheckFailed > 0)."),
+                ("RestartCount", 5, "gt", "Restart Loops Detected", IncidentSeverity.HIGH, "Resource has restarted {value} times, exceeding threshold of 5."),
+                ("FailedDeployments", 0, "gt", "Failed Deployments Detected", IncidentSeverity.HIGH, "Resource experienced {value} failed deployments."),
+            ]
+
+            for metric_name, threshold, condition, title_prefix, severity, desc_template in rules:
+                latest_metric = db.query(Metric).filter(
+                    Metric.resource_id == res.id,
+                    Metric.metric_name == metric_name
+                ).order_by(Metric.timestamp.desc()).first()
+
+                if latest_metric:
+                    triggered = False
+                    if condition == "gt" and latest_metric.value > threshold:
+                        triggered = True
+
+                    if triggered:
+                        # Check for existing open incident
+                        existing = db.query(Incident).filter(
+                            Incident.resource_id == res.id,
+                            Incident.status == IncidentStatus.OPEN,
+                            Incident.title.like(f"%{title_prefix}%")
+                        ).first()
+
+                        if not existing:
+                            db.add(Incident(
+                                title=f"{title_prefix}: {res.name or res.provider_resource_id}",
+                                description=desc_template.format(value=latest_metric.value),
+                                status=IncidentStatus.OPEN,
+                                severity=severity,
+                                resource_id=res.id
+                            ))
         
         db.commit()
         print("scan_incidents_task complete!")
@@ -270,19 +268,30 @@ def calculate_costs_task():
         
     return "success"
 
+from app.services.notifications import dispatch_alert
+
 @celery_app.task(name="app.worker.tasks.deliver_alerts_task")
 def deliver_alerts_task(alert_id: str):
     """
     Async task to deliver notifications via Email/Slack/Push when an alert fires.
     """
     print(f"Executing deliver_alerts_task for alert {alert_id}...")
-    # TODO: Implement delivery integrations
-    time.sleep(1)
+    db = SessionLocalSync()
+    try:
+        dispatch_alert(alert_id, db)
+    except Exception as e:
+        print(f"Error in deliver_alerts_task: {e}")
+    finally:
+        db.close()
+    
     print("deliver_alerts_task complete!")
     return "success"
 
 from app.models.automation_action import AutomationAction, ActionStatus
-from app.services.aws.remediation import restart_ec2_instance, stop_ec2_instance, start_ec2_instance
+from app.services.aws.remediation import (
+    restart_ec2_instance, stop_ec2_instance, start_ec2_instance,
+    restart_container, scale_workload, replace_unhealthy_instance, rollback_deployment
+)
 
 @celery_app.task(name="app.worker.tasks.execute_self_healing_task")
 def execute_self_healing_task(action_id: str):
@@ -306,12 +315,20 @@ def execute_self_healing_task(action_id: str):
         message = "Unsupported action type"
         
         # 2. Map actions to services
-        if action.action_type == "restart":
+        if action.action_type in ["restart", "restart_instance"]:
             success, message = restart_ec2_instance(resource.provider_resource_id, region=resource.region)
-        elif action.action_type == "stop":
+        elif action.action_type in ["stop", "stop_instance"]:
             success, message = stop_ec2_instance(resource.provider_resource_id, region=resource.region)
-        elif action.action_type == "start":
+        elif action.action_type in ["start", "start_instance"]:
             success, message = start_ec2_instance(resource.provider_resource_id, region=resource.region)
+        elif action.action_type == "restart_container":
+            success, message = restart_container(resource.provider_resource_id, region=resource.region)
+        elif action.action_type == "scale_workload":
+            success, message = scale_workload(resource.provider_resource_id, region=resource.region)
+        elif action.action_type == "replace_instance":
+            success, message = replace_unhealthy_instance(resource.provider_resource_id, region=resource.region)
+        elif action.action_type == "rollback_deployment":
+            success, message = rollback_deployment(resource.provider_resource_id, region=resource.region)
             
         # 3. Update status
         action.status = ActionStatus.SUCCESS if success else ActionStatus.FAILED
@@ -324,6 +341,28 @@ def execute_self_healing_task(action_id: str):
     except Exception as e:
         db.rollback()
         print(f"Error in execute_self_healing_task: {e}")
+        raise e
+    finally:
+        db.close()
+        
+    return "success"
+
+from app.services.cost_governance import evaluate_budgets
+
+@celery_app.task(name="app.worker.tasks.enforce_cost_governance_task")
+def enforce_cost_governance_task():
+    """
+    Scheduled task to enforce budget limits and execute kill switches if breached.
+    """
+    print("Executing enforce_cost_governance_task: Checking budgets...")
+    db = SessionLocalSync()
+    
+    try:
+        evaluate_budgets(db)
+        print("enforce_cost_governance_task complete!")
+    except Exception as e:
+        db.rollback()
+        print(f"Error in enforce_cost_governance_task: {e}")
         raise e
     finally:
         db.close()

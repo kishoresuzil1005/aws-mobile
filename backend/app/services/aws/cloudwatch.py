@@ -56,3 +56,15 @@ def get_network_in_metrics(instance_id: str, region: str = None, hours: int = 1)
 
 def get_network_out_metrics(instance_id: str, region: str = None, hours: int = 1):
     return get_metric_data(instance_id, 'NetworkOut', region=region, hours=hours)
+
+def get_memory_metrics(instance_id: str, region: str = None, hours: int = 1):
+    # Typically requires CloudWatch Agent (CWAgent namespace)
+    return get_metric_data(instance_id, 'MemoryUtilization', namespace='CWAgent', region=region, hours=hours)
+
+def get_restart_metrics(resource_id: str, region: str = None, hours: int = 1):
+    # Mocking a restart count metric
+    return get_metric_data(resource_id, 'RestartCount', namespace='Custom/Operations', dimension_name='ResourceId', region=region, hours=hours)
+
+def get_failed_deployment_metrics(resource_id: str, region: str = None, hours: int = 1):
+    # Mocking a failed deployments metric
+    return get_metric_data(resource_id, 'FailedDeployments', namespace='Custom/Operations', dimension_name='ResourceId', region=region, hours=hours)
